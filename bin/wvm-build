@@ -1,0 +1,714 @@
+#!/usr/bin/env bash
+
+show_build_help() {
+	log_info "Build and install a Wine version."
+	log_text ""
+	log_info "Usage:"
+	log_text "  wvm build [options] <version>"
+	log_text ""
+	log_info "Arguments:"
+	log_text "  <version>    Version ID from versions.csv or versions.local.csv"
+	log_text ""
+	log_info "Options:"
+	log_text "  --skip-checksums          Skip sources tarball and mono/gecko checksums"
+	log_text "  --build-image <image>     Build in this container image"
+	log_text "  --stop-after-configure    Stop after configure and keep the partial build"
+	log_text "  --stop-after-make         Stop after make and keep the partial build"
+	log_text "  --stop-after-install      Stop after install and keep the partial build"
+	log_text "  -h, --help                Show this help"
+	log_text ""
+	log_text "Options must come before the version."
+	log_text "Default image: docker.io/library/archlinux:latest"
+	log_text "Remove an interrupted build with 'wvm clean <version>'."
+}
+
+main() {
+	local script_path script_dir
+	script_path=$(readlink -f -- "${BASH_SOURCE[0]}") || exit 1
+	script_dir=$(dirname -- "${script_path}")
+
+	# shellcheck source=includes/shared
+	source "${script_dir}/../includes/shared" || {
+		printf 'wvm: cannot locate includes/shared\n' >&2
+		exit 1
+	}
+
+	local skip_checksums=false
+	local stop_after=""
+	local build_image="docker.io/library/archlinux:latest"
+
+	while [[ "$#" -gt 0 ]]; do
+		case "$1" in
+		--skip-checksums)
+			skip_checksums=true
+			;;
+		--stop-after-configure | --stop-after-make | --stop-after-install)
+			stop_after="${1#--stop-after-}"
+			;;
+		-h | --help | help)
+			show_build_help
+			exit 0
+			;;
+		--build-image)
+			if [[ "$#" -lt 2 || "$2" == -* ]]; then
+				show_build_help >&2
+				log_error "Missing argument for --build-image"
+				exit 1
+			fi
+			build_image="$2"
+			shift
+			;;
+		--build-image=*)
+			build_image="${1#*=}"
+			if [[ -z "${build_image}" ]]; then
+				show_build_help >&2
+				log_error "Missing argument for --build-image"
+				exit 1
+			fi
+			;;
+		-*)
+			show_build_help >&2
+			log_error "Unknown option '$1'"
+			exit 1
+			;;
+		*)
+			break
+			;;
+		esac
+		shift
+	done
+
+	handle_arguments show_build_help 1 "$@"
+
+	local version="$1"
+
+	# shellcheck disable=SC2310
+	load_versions || exit 1
+
+	local row id source_url mono gecko32 gecko64
+	for row in "${version_rows[@]}"; do
+		IFS=$'\t' read -r id source_url mono gecko32 gecko64 <<<"${row}"
+		[[ "${id}" == "${version}" ]] || continue
+
+		local dir
+		# shellcheck disable=SC2311
+		dir=$(resolve_version_dir "${id}")
+		[[ -n "${dir}" ]] || exit 1
+		if [[ -e "${dir}" || -L "${dir}" ]]; then
+			log_error "Already built wine ${id}"
+			exit 1
+		fi
+
+		if ! command -v wget >/dev/null 2>&1; then
+			log_error "Command wget not found"
+			exit 1
+		fi
+
+		if ! command -v distrobox >/dev/null 2>&1; then
+			log_error "Command distrobox not found"
+			exit 1
+		fi
+
+		build_using_distrobox "${id}" "${source_url}" "${mono}" "${gecko32}" "${gecko64}" "${dir}"
+		log_success "Build wine ${id}"
+		exit 0
+	done
+
+	handle_unknown_version "${version}"
+}
+
+build_using_distrobox() {
+	local id="$1"
+	local source_url="$2"
+	local mono="$3"
+	local gecko32="$4"
+	local gecko64="$5"
+	local dir="$6"
+
+	# Use a hidden, per-process work dir. Interrupted builds show up as
+	# partial and never look like a finished install.
+	SECONDS=0
+	set -o pipefail
+
+	if ! mkdir -p "${root}/wine"; then
+		log_error "Failed to create ${root}/wine"
+		exit 1
+	fi
+	acquire_build_lock "${id}"
+
+	local work_dir="${root}/wine/.${id}.build-${BASHPID}"
+	local build_dir="${work_dir}/build"
+	local logfile="${build_dir}/build.log"
+	local container_name="wvm-build-${id}-${BASHPID}"
+	local container_marker="${root}/wine/.${id}.container"
+
+	# shellcheck disable=SC2310 # handle stale container failure explicitly
+	if ! reconcile_container "${container_marker}"; then
+		log_error "Cannot remove stale distrobox container for wine ${id}"
+		exit 1
+	fi
+
+	# shellcheck disable=SC2329 # invoked by the traps below
+	cleanup_build() {
+		local status=$?
+
+		trap - EXIT INT TERM
+		cleanup_container "${container_name}" "${container_marker}"
+		exit "${status}"
+	}
+	trap cleanup_build EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+
+	rm -rf -- "${root}/wine/.${id}.build-"*
+	if ! mkdir -p "${work_dir}"; then
+		log_error "Failed to create ${work_dir}"
+		exit 1
+	fi
+	cd "${work_dir}" || catch_cd
+
+	if ! mkdir -p "${build_dir}"; then
+		log_error "Failed to create ${build_dir}"
+		exit 1
+	fi
+	if ! touch "${logfile}"; then
+		log_error "Failed to create ${logfile}"
+		exit 1
+	fi
+
+	build() {
+		local install_dir="${work_dir}/install"
+
+		set -e
+
+		log_text "Image: ${build_image}"
+
+		download_source "${work_dir}" "${id}" "${source_url}" "${mono}" "${gecko32}" "${gecko64}"
+
+		mkdir -p "${install_dir}"
+
+		cd "${build_dir}" || catch_cd
+
+		prepare_container "${container_name}" "${container_marker}" "${build_image}"
+
+		# shellcheck disable=SC2310 # handle metadata failure explicitly
+		if ! record_build_environment "${container_name}" "${build_image}" "${install_dir}/wine-environment"; then
+			return 1
+		fi
+
+		distrobox enter "${container_name}" -- ../source/configure --enable-archs=x86_64,i386 --disable-tests
+		if [[ "${stop_after}" == configure ]]; then
+			log_warn "Stopped after configure"
+			cleanup_container "${container_name}" "${container_marker}"
+			return 2
+		fi
+
+		local cores
+		cores=$(nproc)
+
+		distrobox enter "${container_name}" -- make -j"${cores}"
+		if [[ "${stop_after}" == make ]]; then
+			log_warn "Stopped after make"
+			cleanup_container "${container_name}" "${container_marker}"
+			return 2
+		fi
+
+		distrobox enter "${container_name}" -- make -j"${cores}" prefix=../install libdir=../install/lib dlldir=../install/lib/wine install
+		if [[ "${stop_after}" == install ]]; then
+			log_warn "Stopped after install"
+			cleanup_container "${container_name}" "${container_marker}"
+			return 2
+		fi
+
+		cleanup_container "${container_name}" "${container_marker}"
+
+		cd "${work_dir}" || catch_cd
+		write_metadata "${id}" "${install_dir}"
+
+		local pairs source status=0
+		# shellcheck disable=SC2311
+		pairs=$(wine_link_pairs_for "${install_dir}" "${work_dir}")
+		while IFS=$'\t' read -r source _; do
+			[[ -n "${source}" ]] || continue
+			if [[ ! -e "${source}" ]]; then
+				log_error "Missing ${source}"
+				status=1
+			fi
+		done <<<"${pairs}"
+		if [[ "${status}" -ne 0 ]]; then
+			return 1
+		fi
+
+		acquire_state_lock
+
+		if [[ -e "${dir}" || -L "${dir}" ]]; then
+			log_error "Already built wine ${id}"
+			return 1
+		fi
+
+		# Assemble the final tree separately and rename it into place, so
+		# wine/<id> never appears half-finished.
+		local dist_dir="${work_dir}/dist"
+		mkdir -p "${dist_dir}"
+		mv -T "${install_dir}" "${dist_dir}/install"
+		mv -T "${work_dir}/mono" "${dist_dir}/mono"
+		mv -T "${work_dir}/gecko" "${dist_dir}/gecko"
+		mv -T "${logfile}" "${dist_dir}/build.log"
+
+		cd "${root}" || catch_cd
+		mv -T "${dist_dir}" "${dir}"
+		rm -rf -- "${work_dir}" ||
+			log_warn "Could not remove ${work_dir}"
+	}
+
+	# A status of 2 means build() hit a --stop-after-* hook. That's
+	# intentional, so keep the partial tree instead of failing.
+	local status
+	build 2>&1 | tee "${logfile}"
+	status=$?
+	trap - EXIT INT TERM
+	if [[ "${status}" -eq 2 ]]; then
+		log_warn "Build stopped before completion; partial build left in ${work_dir}"
+		exit 2
+	fi
+	if [[ "${status}" -ne 0 ]]; then
+		log_error "Build failed, see ${logfile}"
+		cleanup_container "${container_name}" "${container_marker}"
+		exit 1
+	fi
+
+	local duration="${SECONDS}"
+	local minutes=$((duration / 60))
+	local seconds=$((duration % 60))
+
+	log_text ""
+	log_success "Took ${minutes} minutes and ${seconds} seconds"
+	log_text ""
+}
+
+clone_git_source() {
+	local destination="$1"
+	local spec="$2"
+	local git_url git_ref
+
+	# Source format: git+<url>[#<ref>].
+	spec="${spec#git+}"
+	if [[ "${spec}" == *"#"* ]]; then
+		git_url="${spec%%#*}"
+		git_ref="${spec#*#}"
+	else
+		git_url="${spec}"
+		git_ref=""
+	fi
+
+	if [[ -z "${git_url}" ]]; then
+		log_error "Missing git repository URL in source"
+		return 1
+	fi
+	if [[ "${spec}" == *"#"* && -z "${git_ref}" ]]; then
+		log_error "Missing git ref in source"
+		return 1
+	fi
+	if ! command -v git >/dev/null 2>&1; then
+		log_error "Command git not found"
+		return 1
+	fi
+
+	log_warn "Skipping source checksum verification for git source"
+	log_text "Source: git ${git_url}"
+	log_text "Ref: ${git_ref:-default branch}"
+
+	local -a clone_args=(clone --depth 1)
+	if [[ -n "${git_ref}" ]]; then
+		clone_args+=(--branch="${git_ref}")
+	fi
+
+	if ! git "${clone_args[@]}" -- "${git_url}" "${destination}"; then
+		log_error "Cannot clone git source ${git_url}"
+		return 1
+	fi
+
+	local commit
+	if ! commit=$(git -C "${destination}" rev-parse HEAD); then
+		log_error "Cannot read git commit from ${destination}"
+		return 1
+	fi
+	log_text "Commit: ${commit}"
+
+	if [[ ! -f "${destination}/configure" ]]; then
+		log_error "Cannot find configure in git source ${git_url}"
+		return 1
+	fi
+}
+
+download_source() {
+	local work_dir="$1"
+	local id="$2"
+	local source_url="$3"
+	local mono="$4"
+	local gecko32="$5"
+	local gecko64="$6"
+	local tarball="${work_dir}/wine-${id}.tar.xz"
+
+	if [[ "${source_url}" == git+* ]]; then
+		clone_git_source "${work_dir}/source" "${source_url}"
+	else
+		wget -O "${tarball}" "${source_url}"
+		verify_source "${work_dir}" "${id}" "${tarball}" "$(dirname "${source_url}")/sha512sums.asc"
+
+		mkdir -p "${work_dir}/source"
+		if ! tar xf "${tarball}" -C "${work_dir}/source" --strip-components=1 ||
+			[[ ! -f "${work_dir}/source/configure" ]]; then
+			log_error "Cannot extract a Wine source tree from $(basename -- "${tarball}")"
+			return 1
+		fi
+		rm -f "${tarball}"
+	fi
+
+	mkdir -p "${work_dir}/mono"
+	wget -P "${work_dir}/mono" "${mono}"
+
+	mkdir -p "${work_dir}/gecko"
+	wget -P "${work_dir}/gecko" "${gecko32}"
+	wget -P "${work_dir}/gecko" "${gecko64}"
+
+	verify_addons "${work_dir}" "${mono}" "${gecko32}" "${gecko64}"
+}
+
+verify_msi() {
+	local file="$1"
+	local expected="$2"
+
+	if [[ ! -f "${file}" ]]; then
+		log_error "Missing ${file}"
+		return 1
+	fi
+
+	local actual
+	actual=$(sha256sum "${file}")
+	actual=${actual%% *}
+
+	if [[ "${actual}" != "${expected}" ]]; then
+		log_error "Checksum verification failed for $(basename "${file}")"
+		log_error "Expected ${expected}"
+		log_error "Got      ${actual}"
+		return 1
+	fi
+}
+
+read_addon_checksums() {
+	local addons_c="$1"
+	local hashes gecko32_sha gecko64_sha mono_sha conflict
+
+	# Key hashes by type and architecture rather than textual order, so
+	# reordered or additional architecture blocks cannot shift the mapping.
+	if ! hashes=$(awk '
+		$1 == "#define" && $2 ~ /^(GECKO|MONO)_(ARCH|SHA)$/ {
+			kind = $2
+			value = $3
+			gsub(/"/, "", value)
+			split(kind, parts, "_")
+			type = parts[1]
+			if (parts[2] == "ARCH") {
+				arch[type] = value
+			} else if (value ~ /^[0-9a-fA-F]+$/ && length(value) == 64) {
+				key = type SUBSEP arch[type]
+				value = tolower(value)
+				if (key in sha && sha[key] != value) conflict = 1
+				sha[key] = value
+			}
+		}
+		END {
+			mono = sha["MONO" SUBSEP "x86"]
+			mono64 = sha["MONO" SUBSEP "x86_64"]
+			if (mono != "" && mono64 != "" && mono != mono64) conflict = 1
+			if (mono == "") mono = mono64
+			print sha["GECKO" SUBSEP "x86"] "|" sha["GECKO" SUBSEP "x86_64"] "|" mono "|" conflict
+		}
+	' "${addons_c}"); then
+		log_error "Cannot read addon checksums from ${addons_c}"
+		return 1
+	fi
+
+	IFS='|' read -r gecko32_sha gecko64_sha mono_sha conflict <<<"${hashes}"
+
+	if [[ "${conflict}" == "1" ]]; then
+		log_error "Conflicting addon checksums in ${addons_c}"
+		return 1
+	fi
+
+	if [[ -z "${gecko32_sha}" || -z "${gecko64_sha}" || -z "${mono_sha}" ]]; then
+		log_error "Cannot read addon checksums from ${addons_c}"
+		return 1
+	fi
+
+	printf '%s %s %s\n' "${gecko32_sha}" "${gecko64_sha}" "${mono_sha}"
+}
+
+verify_addons() {
+	local work_dir="$1"
+	local mono_url="$2"
+	local gecko32_url="$3"
+	local gecko64_url="$4"
+	local addons_c="${work_dir}/source/dlls/appwiz.cpl/addons.c"
+
+	if [[ "${skip_checksums}" == true ]]; then
+		log_warn "Skipping addon checksum verification"
+		return 0
+	fi
+
+	if [[ ! -f "${addons_c}" ]]; then
+		log_error "Cannot verify addons: ${addons_c} not found"
+		return 1
+	fi
+
+	local hashes
+	# shellcheck disable=SC2310,SC2311
+	if ! hashes=$(read_addon_checksums "${addons_c}"); then
+		return 1
+	fi
+
+	local gecko32_sha gecko64_sha mono_sha
+	read -r gecko32_sha gecko64_sha mono_sha <<<"${hashes}"
+
+	verify_msi "${work_dir}/mono/$(basename "${mono_url}")" "${mono_sha}"
+	verify_msi "${work_dir}/gecko/$(basename "${gecko32_url}")" "${gecko32_sha}"
+	verify_msi "${work_dir}/gecko/$(basename "${gecko64_url}")" "${gecko64_sha}"
+}
+
+verify_source() {
+	local work_dir="$1"
+	local id="$2"
+	local tarball="$3"
+	local sums_url="$4"
+	local sums_file="${work_dir}/sha512sums.asc"
+	local status=0
+
+	if [[ "${skip_checksums}" == true ]]; then
+		log_warn "Skipping source checksum verification"
+		return 0
+	fi
+
+	# The checksum file is fetched over HTTPS from the same host as the
+	# tarball. This detects corruption but not a compromised mirror. The file
+	# is PGP-signed; verifying that signature would require WineHQ's key.
+	if ! wget -O "${sums_file}" "${sums_url}"; then
+		log_error "Failed to download ${sums_url}"
+		rm -f "${sums_file}"
+		return 1
+	fi
+
+	local checksum
+	checksum=$(grep -F "  wine-${id}.tar.xz" "${sums_file}") || true
+	if [[ -z "${checksum}" ]]; then
+		log_error "No checksum found for wine-${id}.tar.xz"
+		status=1
+	elif ! printf '%s\n' "${checksum}" | (cd "${work_dir}" && sha512sum -c -); then
+		log_error "Checksum verification failed for ${tarball}"
+		status=1
+	fi
+
+	rm -f "${sums_file}"
+	return "${status}"
+}
+
+reconcile_container() {
+	local container_marker="$1"
+	local container_name
+
+	[[ -e "${container_marker}" ]] || return 0
+
+	if ! container_name=$(cat -- "${container_marker}"); then
+		log_error "Cannot read ${container_marker}"
+		return 1
+	fi
+
+	if [[ -z "${container_name}" ]]; then
+		log_error "Empty container name in ${container_marker}"
+		return 1
+	fi
+
+	destroy_container "${container_name}" "${container_marker}"
+	local status=$?
+	if [[ "${status}" -ne 0 ]]; then
+		log_error "Could not remove stale distrobox ${container_name}"
+		return 1
+	fi
+}
+
+prepare_container() {
+	local container_name="$1"
+	local container_marker="$2"
+	local container_image="$3"
+
+	# https://gitlab.winehq.org/wine/wine/-/wikis/Building-Wine
+	local build_dependencies=(
+		base-devel
+		mingw-w64-gcc
+
+		# Generally necessary
+		alsa-lib
+		bluez
+		libpulse
+		dbus
+		fontconfig
+		freetype2
+		gnutls
+		mesa
+		libunwind
+		libx11
+		libxcomposite
+		libxcursor
+		libxfixes
+		libxi
+		libxrandr
+		libxrender
+		libxext
+		wayland
+		libglvnd
+		libxkbcommon
+
+		# Needed for many applications
+		gstreamer
+		gst-plugins-base-libs
+		sdl2
+		systemd
+		vulkan-icd-loader
+		vulkan-headers
+
+		# Rare or domain-specific
+		libcups
+		libgphoto2
+		sane
+		krb5
+		smbclient
+		ocl-icd
+		libpcap
+		libusb
+		v4l-utils
+
+		# Missing from documentation
+		opencl-headers
+		ffmpeg
+	)
+
+	# Persist the container name outside the build work directory so a later
+	# build can clean up after an interrupted build.
+	if ! printf '%s\n' "${container_name}" >"${container_marker}"; then
+		log_error "Failed to write ${container_marker}"
+		return 1
+	fi
+
+	if ! distrobox create --name "${container_name}" --image "${container_image}" --yes; then
+		return 1
+	fi
+
+	if ! distrobox enter "${container_name}" -- sudo pacman -Syu --noconfirm "${build_dependencies[@]}"; then
+		return 1
+	fi
+}
+
+# Returns 0 when found, 1 when absent, 2 when distrobox cannot be queried.
+container_exists() {
+	local name="$1"
+	local list
+
+	if ! list=$(distrobox list --no-color 2>/dev/null); then
+		return 2
+	fi
+
+	awk -F'|' -v name="${name}" '
+		NR == 1 { next }
+		{
+			gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2)
+			if ($2 == name) found = 1
+		}
+		END { exit !found }
+	' <<<"${list}"
+}
+
+destroy_container() {
+	local container_name="$1"
+	local container_marker="$2"
+	local status
+
+	if [[ ! -e "${container_marker}" ]]; then
+		return 0
+	fi
+
+	distrobox stop "${container_name}" --yes >/dev/null 2>&1 || true
+	if distrobox rm "${container_name}" --yes >/dev/null 2>&1; then
+		rm -f -- "${container_marker}"
+		return 0
+	fi
+
+	# shellcheck disable=SC2310 # capture "not found" separately from "query failed"
+	if container_exists "${container_name}"; then
+		status=0
+	else
+		status=$?
+	fi
+
+	case "${status}" in
+	0)
+		log_warn "Could not remove distrobox ${container_name}; keeping ${container_marker}"
+		return 1
+		;;
+	1)
+		# The container is gone even though distrobox rm reported failure.
+		rm -f -- "${container_marker}"
+		return 0
+		;;
+	*)
+		log_error "Could not query distrobox containers; keeping ${container_marker}"
+		return 1
+		;;
+	esac
+}
+
+cleanup_container() {
+	local container_name="$1"
+	local container_marker="$2"
+
+	# shellcheck disable=SC2310 # cleanup failures are logged but must not abort
+	destroy_container "${container_name}" "${container_marker}" || true
+}
+
+write_metadata() {
+	local id="$1"
+	local install_dir="$2"
+
+	printf '%s\n' "${id}" >"${install_dir}/wine-version"
+
+	local build_date
+	build_date=$(date --iso-8601=seconds)
+	printf '%s\n' "${build_date}" >"${install_dir}/wine-build"
+}
+
+record_build_environment() {
+	local container_name="$1"
+	local image="$2"
+	local env_file="$3"
+	local packages recorded
+
+	if ! packages=$(distrobox enter "${container_name}" -- pacman -Q); then
+		log_error "Could not record package versions for ${container_name}"
+		return 1
+	fi
+
+	recorded=$(date --iso-8601=seconds)
+
+	if ! {
+		printf 'image=%s\n' "${image}"
+		printf 'recorded=%s\n' "${recorded}"
+		printf 'packages:\n'
+		printf '%s\n' "${packages}"
+	} >"${env_file}"; then
+		log_error "Could not write ${env_file}"
+		return 1
+	fi
+
+	log_text "Recorded build environment in ${env_file}"
+}
+
+main "$@"

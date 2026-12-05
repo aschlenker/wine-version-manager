@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2312
+
+source_base="${WVM_SOURCE_BASE:-https://dl.winehq.org/wine/source}"
+
+show_check_help() {
+	log_info "Check for new upstream Wine releases."
+	log_text ""
+	log_info "Usage:"
+	log_text "  wvm check [options]"
+	log_text ""
+	log_info "Options:"
+	log_text "  --fail-on-new    Exit 1 when versions are missing from versions.csv or versions.local.csv"
+	log_text "  -h, --help       Show this help"
+}
+
+main() {
+	local script_path script_dir
+	script_path=$(readlink -f -- "${BASH_SOURCE[0]}") || exit 1
+	script_dir=$(dirname -- "${script_path}")
+
+	# shellcheck source=includes/shared
+	source "${script_dir}/../includes/shared" || {
+		printf 'wvm: cannot locate includes/shared\n' >&2
+		exit 1
+	}
+
+	local fail_on_new=false
+
+	while [[ "$#" -gt 0 ]]; do
+		case "$1" in
+		--fail-on-new)
+			fail_on_new=true
+			;;
+		-h | --help | help)
+			show_check_help
+			exit 0
+			;;
+		*)
+			show_check_help >&2
+			log_error "Unknown option '$1'"
+			exit 1
+			;;
+		esac
+		shift
+	done
+
+	if ! command -v wget >/dev/null 2>&1; then
+		log_error "Command wget not found"
+		exit 1
+	fi
+
+	load_versions || exit 1
+
+	local -A known=()
+	local row
+	for row in "${version_rows[@]}"; do
+		known["${row%%$'\t'*}"]=1
+	done
+
+	local upstream
+	if ! upstream=$(fetch_upstream_versions); then
+		log_error "Could not fetch Wine versions from ${source_base}"
+		exit 1
+	fi
+
+	if [[ -z "${upstream}" ]]; then
+		log_error "No Wine versions found at ${source_base}"
+		exit 1
+	fi
+
+	local -a missing=()
+	local version
+	while IFS= read -r version; do
+		[[ -n "${version}" ]] || continue
+		[[ -n "${known[${version}]:-}" ]] || missing+=("${version}")
+	done <<<"${upstream}"
+
+	if [[ "${#missing[@]}" -eq 0 ]]; then
+		log_success "Up to date (latest upstream: $(tail -n 1 <<<"${upstream}"))"
+		exit 0
+	fi
+
+	log_warn "New versions available:"
+	for version in "${missing[@]}"; do
+		log_text "${version}"
+	done
+	log_text ""
+
+	if [[ "${fail_on_new}" == true ]]; then
+		exit 1
+	fi
+
+	exit 0
+}
+
+fetch_url() {
+	wget -q --timeout=30 --tries=2 -O- "$1"
+}
+
+fetch_upstream_versions() {
+	local listing series dir
+
+	listing=$(fetch_url "${source_base}/") || return 1
+
+	# Find the newest major series. WineHQ keeps N.x (development) and N.0
+	# (stable) dirs, and releases can land in either.
+	series=$(grep -oE 'href="[0-9]+\.(x|0)/"' <<<"${listing}" |
+		sed -E 's/href="([0-9]+)\..*/\1/' |
+		sort -n |
+		tail -n 1)
+
+	[[ -n "${series}" ]] || return 1
+
+	for dir in "${series}.x" "${series}.0"; do
+		if ! listing=$(fetch_url "${source_base}/${dir}/"); then
+			continue
+		fi
+		grep -oE "wine-${series}\.[0-9]+\.tar\.xz" <<<"${listing}" |
+			sed -E "s/^wine-(.*)\.tar\.xz$/\1/"
+	done | sort -uV
+}
+
+main "$@"

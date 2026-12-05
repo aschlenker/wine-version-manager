@@ -1,0 +1,6 @@
+# System Files
+.DS_Store
+
+# Project
+wine/
+versions.local.csv

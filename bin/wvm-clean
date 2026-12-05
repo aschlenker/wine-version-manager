@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+
+# shellcheck disable=SC2329 # called by handle_arguments
+show_clean_help() {
+	log_info "Remove partial build state left by an interrupted build."
+	log_text ""
+	log_info "Usage:"
+	log_text "  wvm clean <version>"
+	log_text ""
+	log_info "Arguments:"
+	log_text "  <version>    Version shown under \"Partial\" by wvm ls"
+	log_text ""
+	log_info "Options:"
+	log_text "  -h, --help    Show this help"
+}
+
+main() {
+	local script_path script_dir
+	script_path=$(readlink -f -- "${BASH_SOURCE[0]}") || exit 1
+	script_dir=$(dirname -- "${script_path}")
+
+	# shellcheck source=includes/shared
+	source "${script_dir}/../includes/shared" || {
+		printf 'wvm: cannot locate includes/shared\n' >&2
+		exit 1
+	}
+
+	handle_arguments show_clean_help 1 "$@"
+
+	local version="$1"
+
+	local dir
+	dir=$(resolve_version_dir "${version}")
+	[[ -n "${dir}" ]] || exit 1
+
+	local name
+	name=$(basename "${dir}")
+
+	local partials=()
+	mapfile -t partials < <(partial_build_dirs "${name}" || true)
+
+	# Take the same lock as build so we can't delete a directory that's
+	# still in use.
+	local lock_file="${root}/wine/.${name}.lock"
+
+	if [[ "${#partials[@]}" -eq 0 && ! -e "${lock_file}" ]]; then
+		log_success "No partial build for wine ${name}"
+		exit 0
+	fi
+
+	acquire_build_lock "${name}"
+
+	# A build may have finished between the first check and acquiring the lock.
+	mapfile -t partials < <(partial_build_dirs "${name}" || true)
+
+	if [[ "${#partials[@]}" -eq 0 ]]; then
+		log_success "No partial build for wine ${name}"
+		exit 0
+	fi
+
+	local path
+	for path in "${partials[@]}"; do
+		if ! rm -rf -- "${path}"; then
+			log_error "Failed to remove ${path}"
+			exit 1
+		fi
+	done
+
+	log_success "Removed partial build for wine ${name}"
+	exit 0
+}
+
+main "$@"

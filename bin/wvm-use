@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+
+# shellcheck disable=SC2329 # called by handle_arguments
+show_use_help() {
+	log_info "Switch the active Wine version."
+	log_text ""
+	log_info "Usage:"
+	log_text "  wvm use <version>"
+	log_text "  wvm use file"
+	log_text "  wvm use none"
+	log_text ""
+	log_info "Arguments:"
+	log_text "  <version>    Version built under wine/"
+	log_text "  file         Read the version from ./.wine-version"
+	log_text "  none         Disable Wine"
+	log_text ""
+	log_info "Options:"
+	log_text "  -h, --help    Show this help"
+	log_text ""
+	log_text "Uses sudo to update links under /usr/local."
+}
+
+main() {
+	local script_path script_dir
+	script_path=$(readlink -f -- "${BASH_SOURCE[0]}") || exit 1
+	script_dir=$(dirname -- "${script_path}")
+
+	# shellcheck source=includes/shared
+	source "${script_dir}/../includes/shared" || {
+		printf 'wvm: cannot locate includes/shared\n' >&2
+		exit 1
+	}
+
+	handle_arguments show_use_help 1 "$@"
+
+	local version="$1"
+
+	local cwd
+	cwd=$(pwd)
+	if [[ ! -d "${cwd}" ]]; then
+		log_error "No working directory"
+		exit 1
+	fi
+
+	# Only the elevated process changes state, so it owns the state lock.
+	if [[ "${UID}" -eq 0 ]]; then
+		acquire_state_lock
+	fi
+
+	local current
+	current=$(get_current_version)
+
+	if [[ "${version}" == "none" ]]; then
+		if [[ -z "${current}" ]] && ! has_managed_links; then
+			log_success "Already using none"
+			exit 0
+		fi
+
+		as_sudo "$@"
+		disable_wine
+		log_success "Now using none"
+		exit 0
+	fi
+
+	local selected
+	if [[ "${version}" == "file" ]]; then
+		local version_file="${cwd}/.wine-version"
+
+		if [[ ! -f "${version_file}" || ! -r "${version_file}" ]]; then
+			log_error "No readable .wine-version file found"
+			exit 1
+		fi
+
+		# Only the first line is used; warn about extra non-empty lines.
+		local line number=0
+		while IFS= read -r line || [[ -n "${line}" ]]; do
+			line=$(normalize_line "${line}")
+			number=$((number + 1))
+
+			if [[ "${number}" -eq 1 ]]; then
+				selected="${line}"
+			elif [[ -n "${line}" ]]; then
+				log_warn "Ignoring extra line ${number} in .wine-version: ${line}"
+			fi
+		done <"${version_file}"
+
+		if [[ -z "${selected}" ]]; then
+			log_error "Malformed .wine-version file found"
+			exit 1
+		fi
+	else
+		selected="${version}"
+	fi
+
+	local dir
+	dir=$(resolve_version_dir "${selected}")
+	[[ -n "${dir}" ]] || exit 1
+
+	selected=$(basename "${dir}")
+
+	if [[ -d "${dir}" ]]; then
+		if [[ "${current}" == "${selected}" ]] && wine_links_intact "${selected}"; then
+			log_success "Already using wine ${selected}"
+			exit 0
+		fi
+
+		# enable_wine expects a real dir here; following a symlink could write
+		# outside /usr/local.
+		if [[ -L /usr/local/share/wine ]]; then
+			log_error "Refusing to use symlinked /usr/local/share/wine"
+			exit 1
+		fi
+
+		if ! validate_wine "${selected}"; then
+			log_error "Cannot use wine ${selected}"
+			exit 1
+		fi
+
+		as_sudo "$@"
+		disable_wine
+		if ! enable_wine "${selected}"; then
+			log_error "Failed to enable wine ${selected}"
+			# Don't leave a half-broken install: fall back to none or the
+			# version that was active before this attempt.
+			disable_wine
+			if [[ -z "${current}" ]]; then
+				log_warn "Wine left disabled"
+			else
+				log_warn "Restoring wine ${current}"
+				enable_wine "${current}" || log_error "Failed to restore wine ${current}"
+			fi
+			exit 1
+		fi
+		log_success "Now using wine ${selected}"
+		exit 0
+	fi
+
+	handle_unknown_version "${selected}"
+}
+
+is_wvm_link() {
+	local path="$1"
+	local target
+
+	[[ -L "${path}" ]] || return 1
+	target=$(readlink -- "${path}") || return 1
+	wvm_target_prefix "${target}" >/dev/null
+}
+
+remove_link() {
+	local path="$1"
+
+	if is_wvm_link "${path}"; then
+		rm -f -- "${path}"
+	elif [[ -L "${path}" ]]; then
+		log_warn "Not removing ${path}: not created by wvm"
+	elif [[ -e "${path}" ]]; then
+		log_warn "Not removing ${path}: not a symlink"
+	fi
+}
+
+# Only remove links into a known wvm build. Anything else gets a warning and
+# is left alone.
+disable_wine() {
+	local destinations path
+
+	destinations=$(managed_link_destinations)
+	while IFS= read -r path; do
+		[[ -n "${path}" ]] || continue
+		remove_link "${path}"
+	done <<<"${destinations}"
+
+	if [[ -L /usr/local/share/wine ]]; then
+		log_warn "Not removing /usr/local/share/wine: not a directory created by wvm"
+	elif [[ -d /usr/local/share/wine ]]; then
+		if ! rmdir /usr/local/share/wine 2>/dev/null; then
+			log_warn "Not removing non-empty /usr/local/share/wine"
+		fi
+	fi
+
+	if ! has_managed_links; then
+		clear_wvm_state
+	fi
+}
+
+validate_link() {
+	local source="$1"
+	local destination="$2"
+
+	if [[ ! -e "${source}" ]]; then
+		log_error "Missing ${source}"
+		return 1
+	fi
+
+	if [[ -L "${destination}" ]] && ! is_wvm_link "${destination}"; then
+		log_error "Refusing to overwrite ${destination}: not created by wvm"
+		return 1
+	fi
+
+	if [[ -e "${destination}" && ! -L "${destination}" ]]; then
+		log_error "Refusing to overwrite ${destination}"
+		return 1
+	fi
+}
+
+apply_wine_links() {
+	local version="$1"
+	local status=0 pairs source destination
+
+	pairs=$(wine_link_pairs "${version}")
+	while IFS=$'\t' read -r source destination; do
+		[[ -n "${source}" ]] || continue
+		if ! validate_link "${source}" "${destination}"; then
+			status=1
+			continue
+		fi
+		if ! ln -sfn "${source}" "${destination}"; then
+			log_error "Failed to link ${destination}"
+			status=1
+		fi
+	done <<<"${pairs}"
+
+	return "${status}"
+}
+
+wine_links_intact() {
+	local version="$1"
+	local pairs source destination target
+
+	pairs=$(wine_link_pairs "${version}")
+	while IFS=$'\t' read -r source destination; do
+		[[ -n "${source}" ]] || continue
+		[[ -e "${source}" ]] || return 1
+		[[ -L "${destination}" ]] || return 1
+		target=$(readlink -- "${destination}") || return 1
+		[[ "${target}" == "${source}" ]] || return 1
+	done <<<"${pairs}"
+
+	return 0
+}
+
+validate_wine() {
+	local version="$1"
+	local status=0 pairs source destination
+
+	pairs=$(wine_link_pairs "${version}")
+	while IFS=$'\t' read -r source destination; do
+		[[ -n "${source}" ]] || continue
+		validate_link "${source}" "${destination}" || status=1
+	done <<<"${pairs}"
+
+	return "${status}"
+}
+
+enable_wine() {
+	local version="$1"
+
+	# disable_wine may have removed these empty dirs, so recreate them before
+	# recording the root and linking everything up.
+	mkdir -p /usr/local/include /usr/local/lib /usr/local/share/applications /usr/local/share/wine /usr/local/share/man/man1 || return 1
+
+	record_wvm_root || return 1
+	apply_wine_links "${version}"
+}
+
+main "$@"

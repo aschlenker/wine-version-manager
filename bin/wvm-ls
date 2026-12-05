@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+
+# shellcheck disable=SC2329 # called by handle_arguments
+show_ls_help() {
+	log_info "List available and built Wine versions."
+	log_text ""
+	log_info "Usage:"
+	log_text "  wvm ls"
+	log_text ""
+	log_text "Available versions come from versions.csv and versions.local.csv; built versions live under wine/."
+	log_text ""
+	log_info "Options:"
+	log_text "  -h, --help    Show this help"
+}
+
+main() {
+	local script_path script_dir
+	script_path=$(readlink -f -- "${BASH_SOURCE[0]}") || exit 1
+	script_dir=$(dirname -- "${script_path}")
+
+	# shellcheck source=includes/shared
+	source "${script_dir}/../includes/shared" || {
+		printf 'wvm: cannot locate includes/shared\n' >&2
+		exit 1
+	}
+
+	handle_arguments show_ls_help 0 "$@"
+
+	if ! load_versions; then
+		exit 1
+	fi
+
+	log_info "Available:"
+
+	local available=()
+	if [[ "${#version_rows[@]}" -gt 0 ]]; then
+		local rows
+		rows=$(printf '%s\n' "${version_rows[@]}" | sort --version-sort -f)
+		mapfile -t available <<<"${rows}"
+	fi
+
+	local entry
+	for entry in "${available[@]}"; do
+		log_text "${entry%%$'\t'*}"
+	done
+
+	log_text ""
+
+	log_info "Build:"
+
+	local current
+	current=$(get_current_version)
+
+	local builds=()
+	if [[ -d "${root}/wine" ]]; then
+		local dirs
+		dirs=$(find "${root}/wine" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%f\n')
+		dirs=$(sort --version-sort -f <<<"${dirs}")
+		if [[ -n "${dirs}" ]]; then
+			mapfile -t builds <<<"${dirs}"
+		fi
+	fi
+
+	for entry in "${builds[@]}"; do
+		if [[ "${entry}" == "${current}" ]]; then
+			log_text "${entry} (current)"
+		else
+			log_text "${entry}"
+		fi
+	done
+
+	local partials
+	partials=$(partial_build_counts)
+
+	if [[ -n "${partials}" ]]; then
+		log_text ""
+		log_info "Partial:"
+
+		local count
+		while IFS=$'\t' read -r entry count; do
+			if [[ "${count}" -eq 1 ]]; then
+				log_text "${entry} (1 partial build)"
+			else
+				log_text "${entry} (${count} partial builds)"
+			fi
+		done <<<"${partials}"
+	fi
+
+	exit 0
+}
+
+main "$@"

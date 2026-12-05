@@ -1,0 +1,525 @@
+#!/usr/bin/env bash
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P) || exit 1
+
+show_help() {
+	log_info "Wine Version Manager"
+	log_text "Build and switch between Wine versions without touching distro packages."
+	log_text ""
+	log_info "Usage:"
+	log_text "  wvm <command> [arguments]"
+	log_text ""
+	log_info "Commands:"
+	log_text "  ls        List available and built Wine versions"
+	log_text "  check     Check for new upstream Wine releases"
+	log_text "  build     Build and install a Wine version"
+	log_text "  use       Switch the active Wine version"
+	log_text "  current   Show the active Wine version"
+	log_text "  rm        Remove a built Wine version"
+	log_text "  clean     Remove partial build state"
+	log_text "  help      Show this help"
+	log_text ""
+	log_info "Options:"
+	log_text "  -h, --help    Show this help"
+	log_text ""
+	log_text "Run 'wvm <command> --help' for command-specific options."
+}
+
+# Paths wvm links into /usr/local. disable_wine only removes links pointing
+# into one of our builds, so anything else is left alone.
+binary_entries=(
+	function_grep.pl
+	msidb
+	msiexec
+	notepad
+	regedit
+	regsvr32
+	widl
+	wine
+	wineboot
+	winebuild
+	winecfg
+	wineconsole
+	winecpp
+	winedbg
+	winedump
+	winefile
+	wineg++
+	winegcc
+	winemaker
+	winemine
+	winepath
+	wineserver
+	wmc
+	wrc
+)
+
+manual_entries=(
+	msiexec.1
+	notepad.1
+	regedit.1
+	regsvr32.1
+	widl.1
+	wine.1
+	wineboot.1
+	winebuild.1
+	winecfg.1
+	wineconsole.1
+	winecpp.1
+	winedbg.1
+	winedump.1
+	winefile.1
+	wineg++.1
+	winegcc.1
+	winemaker.1
+	winemine.1
+	winepath.1
+	wineserver.1
+	wmc.1
+	wrc.1
+)
+
+share_entries=(
+	fonts
+	nls
+	winmd
+	wine.inf
+	mono
+	gecko
+)
+
+include_entries=(
+	wine
+)
+
+share_file_entries=(
+	applications/wine.desktop
+)
+
+localized_manual_dirs=(
+	de.UTF-8
+	fr.UTF-8
+	pl.UTF-8
+)
+
+log_color() {
+	local color="$1"
+	local text="$2"
+	local fd="${3:-1}"
+
+	if [[ -t "${fd}" ]]; then
+		printf '\033[%sm%s\033[0m\n' "${color}" "${text}" >&"${fd}"
+	else
+		printf '%s\n' "${text}" >&"${fd}"
+	fi
+}
+
+log_text() {
+	printf '%s\n' "$1"
+}
+
+log_info() {
+	log_color "0;34" "$1"
+}
+
+log_success() {
+	log_color "0;32" "$1"
+}
+
+log_warn() {
+	log_color "1;33" "$1"
+}
+
+log_error() {
+	log_color "0;31" "$1" 2
+}
+
+trim() {
+	local value="$1"
+
+	value="${value#"${value%%[![:space:]]*}"}"
+	value="${value%"${value##*[![:space:]]}"}"
+	printf '%s' "${value}"
+}
+
+normalize_line() {
+	local line="${1//$'\r'/}"
+	trim "${line}"
+}
+
+version_rows=()
+
+# Parse one versions file. Comments and blank lines are skipped.
+load_versions_file() {
+	local file="$1"
+	local line number=0
+	local id source_url mono gecko32 gecko64
+	local commas shown_id
+
+	if [[ ! -r "${file}" ]]; then
+		log_error "Cannot read ${file}"
+		return 1
+	fi
+
+	while IFS= read -r line || [[ -n "${line}" ]]; do
+		number=$((number + 1))
+		line=$(normalize_line "${line}")
+
+		[[ -z "${line}" ]] && continue
+		[[ "${line}" == \#* ]] && continue
+
+		commas="${line//[^,]/}"
+		if [[ "${#commas}" -ne 4 ]]; then
+			log_error "${file}:${number}: expected 5 comma-separated fields"
+			return 1
+		fi
+
+		IFS=, read -r id source_url mono gecko32 gecko64 <<<"${line}"
+
+		id=$(trim "${id}")
+		source_url=$(trim "${source_url}")
+		mono=$(trim "${mono}")
+		gecko32=$(trim "${gecko32}")
+		gecko64=$(trim "${gecko64}")
+
+		if [[ -z "${id}" ]]; then
+			log_error "${file}:${number}: empty version"
+			return 1
+		fi
+
+		if [[ ! "${id}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ || "${id}" == *".."* ]]; then
+			shown_id="${id//[[:cntrl:]]/?}"
+			log_error "${file}:${number}: invalid version '${shown_id}'"
+			return 1
+		fi
+
+		if [[ -z "${source_url}" || -z "${mono}" || -z "${gecko32}" || -z "${gecko64}" ]]; then
+			log_error "${file}:${number}: missing field for version '${id}'"
+			return 1
+		fi
+
+		version_rows+=("${id}"$'\t'"${source_url}"$'\t'"${mono}"$'\t'"${gecko32}"$'\t'"${gecko64}")
+	done <"${file}"
+}
+
+# Parse versions.csv plus versions.local.csv when present.
+load_versions() {
+	version_rows=()
+
+	load_versions_file "${root}/versions.csv" || return 1
+
+	if [[ -e "${root}/versions.local.csv" ]]; then
+		load_versions_file "${root}/versions.local.csv" || return 1
+	fi
+}
+
+# Shared argument handling. --help short-circuits; a wrong number of
+# arguments shows the command help on stderr and exits.
+handle_arguments() {
+	local help_function="$1" expected_args="$2"
+	shift 2
+
+	if [[ "$#" -eq 1 && ("$1" == "-h" || "$1" == "--help" || "$1" == "help") ]]; then
+		"${help_function}"
+		exit 0
+	fi
+
+	if [[ "$#" -lt "${expected_args}" ]]; then
+		"${help_function}" >&2
+		log_error "Missing argument"
+		exit 1
+	fi
+
+	if [[ "$#" -gt "${expected_args}" ]]; then
+		"${help_function}" >&2
+		if [[ "${expected_args}" -eq 0 ]]; then
+			log_error "Unknown argument '$1'"
+		else
+			log_error "Too many arguments"
+		fi
+		exit 1
+	fi
+}
+
+handle_unknown_version() {
+	local version="$1"
+
+	"${root}/bin/wvm-ls"
+	log_text ""
+	log_error "Unknown wine ${version}"
+	exit 1
+}
+
+# Ownership state lives outside the checkout so links remain recognizable
+# after the checkout is moved or renamed. Each line in the roots file is a
+# checkout root that has created managed links. Current-version metadata also
+# lives here, keeping it off PATH.
+wvm_state_dir="/usr/local/lib/wvm"
+wvm_state_file="${wvm_state_dir}/roots"
+
+get_current_metadata() {
+	local file="$1"
+
+	if [[ -e "${wvm_state_dir}/${file}" ]]; then
+		cat "${wvm_state_dir}/${file}"
+	fi
+}
+
+get_recorded_roots() {
+	[[ -r "${wvm_state_file}" ]] || return 1
+	cat -- "${wvm_state_file}"
+}
+
+# Work out the <root>/wine/ prefix a link points into. We check recorded
+# roots too, so links are still recognized after moving the checkout.
+wvm_target_prefix() {
+	local target="$1"
+	local recorded roots
+
+	if [[ "${target}" == "${root}/wine/"* ]]; then
+		printf '%s\n' "${root}/wine/"
+		return 0
+	fi
+
+	roots=$(get_recorded_roots) || return 1
+	while IFS= read -r recorded; do
+		[[ -n "${recorded}" ]] || continue
+		if [[ "${target}" == "${recorded}/wine/"* ]]; then
+			printf '%s\n' "${recorded}/wine/"
+			return 0
+		fi
+	done <<<"${roots}"
+
+	return 1
+}
+
+record_wvm_root() {
+	local roots
+
+	mkdir -p "${wvm_state_dir}" || return 1
+	chmod 0755 "${wvm_state_dir}" || return 1
+
+	roots=$(get_recorded_roots) || roots=""
+	if ! grep -Fqx -- "${root}" <<<"${roots}"; then
+		printf '%s\n' "${root}" >>"${wvm_state_file}" || return 1
+	fi
+	chmod 0644 "${wvm_state_file}" || return 1
+}
+
+clear_wvm_state() {
+	rm -f -- "${wvm_state_file}"
+	rmdir -- "${wvm_state_dir}" 2>/dev/null || true
+}
+
+managed_link_destinations() {
+	local binary entry manual
+
+	for binary in "${binary_entries[@]}"; do
+		printf '%s\n' "/usr/local/bin/${binary}"
+	done
+
+	printf '%s\n' "${wvm_state_dir}/wine-version" "${wvm_state_dir}/wine-build" /usr/local/lib/wine
+
+	for entry in "${include_entries[@]}"; do
+		printf '%s\n' "/usr/local/include/${entry}"
+	done
+
+	for entry in "${share_entries[@]}"; do
+		printf '%s\n' "/usr/local/share/wine/${entry}"
+	done
+
+	for entry in "${share_file_entries[@]}"; do
+		printf '%s\n' "/usr/local/share/${entry}"
+	done
+
+	for manual in "${manual_entries[@]}"; do
+		printf '%s\n' "/usr/local/share/man/man1/${manual}"
+	done
+
+	for entry in "${localized_manual_dirs[@]}"; do
+		printf '%s\n' "/usr/local/share/man/${entry}"
+	done
+}
+
+# Recover versions from the links themselves. This is the fallback when the
+# metadata link is missing or dangling, e.g. after moving the checkout.
+managed_link_versions() {
+	local destinations path target prefix
+	local -a versions=()
+
+	destinations=$(managed_link_destinations)
+	while IFS= read -r path; do
+		[[ -n "${path}" ]] || continue
+		[[ -L "${path}" ]] || continue
+		target=$(readlink -- "${path}") || continue
+		prefix=$(wvm_target_prefix "${target}") || continue
+		target="${target#"${prefix}"}"
+		versions+=("${target%%/*}")
+	done <<<"${destinations}"
+
+	if [[ "${#versions[@]}" -gt 0 ]]; then
+		printf '%s\n' "${versions[@]}" | sort -u
+	fi
+}
+
+has_managed_links() {
+	local versions
+
+	versions=$(managed_link_versions)
+	[[ -n "${versions}" ]]
+}
+
+get_current_version() {
+	local version versions
+
+	version=$(get_current_metadata wine-version)
+	if [[ -n "${version}" ]]; then
+		printf '%s\n' "${version}"
+		return 0
+	fi
+
+	# A missing or dangling metadata link is not the same as no installation.
+	# Fall back to the managed links, but only when they agree on one version.
+	versions=$(managed_link_versions)
+	if [[ -n "${versions}" && "${versions}" != *$'\n'* ]]; then
+		printf '%s\n' "${versions}"
+	fi
+}
+
+# Turn a version into a path under wine/, refusing anything that escapes it.
+get_version_dir() {
+	local version="$1"
+	local wine_root dir
+
+	wine_root=$(realpath -m "${root}/wine")
+	dir=$(realpath -m "${wine_root}/${version}")
+
+	if [[ "$(dirname "${dir}")" != "${wine_root}" ]]; then
+		return 1
+	fi
+
+	printf '%s\n' "${dir}"
+}
+
+resolve_version_dir() {
+	local version="$1"
+	local dir
+
+	if ! dir=$(get_version_dir "${version}"); then
+		log_error "Invalid wine ${version}"
+		return 1
+	fi
+	printf '%s\n' "${dir}"
+}
+
+# Pair each managed /usr/local path with its source in the build. Most mirror
+# install/, but metadata and mono/gecko need special handling.
+wine_link_pairs_for() {
+	local install_dir="$1"
+	local version_dir="$2"
+	local destinations destination source
+
+	destinations=$(managed_link_destinations)
+	while IFS= read -r destination; do
+		[[ -n "${destination}" ]] || continue
+		case "${destination}" in
+		"${wvm_state_dir}/wine-version") source="${install_dir}/wine-version" ;;
+		"${wvm_state_dir}/wine-build") source="${install_dir}/wine-build" ;;
+		/usr/local/share/wine/mono) source="${version_dir}/mono" ;;
+		/usr/local/share/wine/gecko) source="${version_dir}/gecko" ;;
+		*) source="${install_dir}${destination#/usr/local}" ;;
+		esac
+		printf '%s\t%s\n' "${source}" "${destination}"
+	done <<<"${destinations}"
+}
+
+wine_link_pairs() {
+	local version="$1"
+
+	wine_link_pairs_for "${root}/wine/${version}/install" "${root}/wine/${version}"
+}
+
+partial_build_dirs() {
+	find "${root}/wine" -mindepth 1 -maxdepth 1 -type d -name ".${1}.build-*" 2>/dev/null
+}
+
+# Count hidden .<version>.build-<pid> dirs per version for `wvm ls`.
+partial_build_counts() {
+	local entry name version
+	local -A counts=()
+
+	for entry in "${root}/wine/"* "${root}/wine/."*; do
+		[[ -d "${entry}" ]] || continue
+		name=$(basename -- "${entry}")
+		[[ "${name}" == .*.build-* ]] || continue
+		version="${name#.}"
+		version="${version%.build-*}"
+		[[ -n "${version}" ]] || continue
+		counts["${version}"]=$((${counts["${version}"]:-0} + 1))
+	done
+
+	for version in "${!counts[@]}"; do
+		printf '%s\t%s\n' "${version}" "${counts[${version}]}"
+	done | sort --version-sort -f
+}
+
+build_lock_fd=""
+
+# Only one build per version at a time. The lock sits outside the work dir
+# so `wvm clean` can tell whether a build is still running.
+acquire_build_lock() {
+	local version="$1"
+	local lock_file="${root}/wine/.${version}.lock"
+
+	if ! command -v flock >/dev/null 2>&1; then
+		log_error "Command flock not found"
+		exit 1
+	fi
+
+	exec {build_lock_fd}>"${lock_file}" || {
+		log_error "Failed to open ${lock_file}"
+		exit 1
+	}
+
+	if ! flock -n "${build_lock_fd}"; then
+		log_error "A build for wine ${version} is already running"
+		exit 1
+	fi
+}
+
+state_lock_fd=""
+
+# Serialize state changes across wvm processes and checkouts. Locking the
+# shared install prefix avoids creating a root-owned lock file when wvm use
+# runs elevated, and works for read-only checkouts.
+acquire_state_lock() {
+	if [[ -n "${state_lock_fd}" ]]; then
+		return 0
+	fi
+
+	if ! command -v flock >/dev/null 2>&1; then
+		log_error "Command flock not found"
+		exit 1
+	fi
+
+	exec {state_lock_fd}</usr/local || {
+		log_error "Failed to open /usr/local for locking"
+		exit 1
+	}
+
+	if ! flock "${state_lock_fd}"; then
+		log_error "Failed to acquire state lock"
+		exit 1
+	fi
+}
+
+catch_cd() {
+	log_error "Failed to change directory"
+	exit 1
+}
+
+# Re-run under sudo. Callers check everything first, so we only ask for a
+# password once the operation looks valid.
+as_sudo() {
+	[[ "${UID}" -eq 0 ]] || exec sudo bash "$0" "$@"
+}

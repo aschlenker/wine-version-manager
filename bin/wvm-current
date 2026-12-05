@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+
+# shellcheck disable=SC2329 # called by handle_arguments
+show_current_help() {
+	log_info "Show the active Wine version and build date."
+	log_text ""
+	log_info "Usage:"
+	log_text "  wvm current"
+	log_text ""
+	log_info "Options:"
+	log_text "  -h, --help    Show this help"
+}
+
+main() {
+	local script_path script_dir
+	script_path=$(readlink -f -- "${BASH_SOURCE[0]}") || exit 1
+	script_dir=$(dirname -- "${script_path}")
+
+	# shellcheck source=includes/shared
+	source "${script_dir}/../includes/shared" || {
+		printf 'wvm: cannot locate includes/shared\n' >&2
+		exit 1
+	}
+
+	handle_arguments show_current_help 0 "$@"
+
+	local version
+	version=$(get_current_version)
+	local build
+	build=$(get_current_metadata wine-build)
+
+	if [[ -z "${version}" && -z "${build}" ]]; then
+		log_success "None in use"
+		exit 0
+	fi
+
+	if [[ -z "${version}" ]]; then
+		log_error "Version metadata missing"
+		exit 1
+	fi
+
+	log_success "${version}"
+	if [[ -z "${build}" ]]; then
+		log_warn "Build metadata missing"
+		exit 1
+	fi
+
+	log_success "${build}"
+	exit 0
+}
+
+main "$@"
