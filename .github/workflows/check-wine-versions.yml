@@ -1,0 +1,62 @@
+name: Check for new Wine releases
+
+on:
+    schedule:
+        - cron: "17 6 * * *"
+    workflow_dispatch:
+
+permissions:
+    contents: read
+    issues: write
+
+jobs:
+    check:
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Run wvm check
+              id: check
+              run: |
+                  set +e
+                  ./bin/wvm check --fail-on-new >check-output.txt 2>&1
+                  status=$?
+                  cat check-output.txt
+
+                  if [ "${status}" -eq 0 ]; then
+                    echo "result=current" >>"${GITHUB_OUTPUT}"
+                  elif grep -q 'New versions available' check-output.txt; then
+                    # --fail-on-new exits 1 for both new releases and errors.
+                    echo "result=new" >>"${GITHUB_OUTPUT}"
+                  else
+                    exit "${status}"
+                  fi
+
+            - name: Report result
+              if: steps.check.outputs.result
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  RESULT: ${{ steps.check.outputs.result }}
+              run: |
+                  title="New Wine version available"
+                  number=$(gh issue list --state open --limit 100 --repo "${GITHUB_REPOSITORY}" \
+                    --json number,title \
+                    --jq "first(.[] | select(.title == \"${title}\") | .number) // empty")
+
+                  if [ "${RESULT}" = "new" ]; then
+                    {
+                      cat check-output.txt
+                      echo
+                      echo "[View workflow run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+                    } >issue-body.md
+
+                    if [ -n "${number}" ]; then
+                      gh issue edit "${number}" --repo "${GITHUB_REPOSITORY}" --body-file issue-body.md
+                    else
+                      gh issue create --repo "${GITHUB_REPOSITORY}" --title "${title}" --body-file issue-body.md
+                    fi
+                  elif [ -n "${number}" ]; then
+                    gh issue close "${number}" --repo "${GITHUB_REPOSITORY}" \
+                      --comment "versions.csv now contains all upstream releases."
+                  fi
