@@ -99,26 +99,34 @@ fetch_url() {
 }
 
 fetch_upstream_versions() {
-	local listing series dir
+	local listing series_list series dir dir_listing releases
 
 	listing=$(fetch_url "${source_base}/") || return 1
 
-	# Find the newest major series. WineHQ keeps N.x (development) and N.0
-	# (stable) dirs, and releases can land in either.
-	series=$(grep -oE 'href="[0-9]+\.(x|0)/"' <<<"${listing}" |
+	# Newest series first. WineHQ can create a series directory (e.g. an
+	# empty 12.0) before its first release, so skip series without tarballs.
+	series_list=$(grep -oE 'href="[0-9]+\.(x|0)/"' <<<"${listing}" |
 		sed -E 's/href="([0-9]+)\..*/\1/' |
-		sort -n |
-		tail -n 1)
+		sort -rnu)
 
-	[[ -n "${series}" ]] || return 1
+	while IFS= read -r series; do
+		[[ -n "${series}" ]] || continue
 
-	for dir in "${series}.x" "${series}.0"; do
-		if ! listing=$(fetch_url "${source_base}/${dir}/"); then
-			continue
+		releases=$(for dir in "${series}.x" "${series}.0"; do
+			if ! dir_listing=$(fetch_url "${source_base}/${dir}/"); then
+				continue
+			fi
+			grep -oE "wine-${series}\.[0-9]+\.tar\.xz" <<<"${dir_listing}" |
+				sed -E "s/^wine-(.*)\.tar\.xz$/\1/"
+		done | sort -uV)
+
+		if [[ -n "${releases}" ]]; then
+			printf '%s\n' "${releases}"
+			return 0
 		fi
-		grep -oE "wine-${series}\.[0-9]+\.tar\.xz" <<<"${listing}" |
-			sed -E "s/^wine-(.*)\.tar\.xz$/\1/"
-	done | sort -uV
+	done <<<"${series_list}"
+
+	return 1
 }
 
 main "$@"
