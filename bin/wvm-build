@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2310,SC2311
 
 show_build_help() {
 	log_info "Build and install a Wine version."
@@ -135,6 +136,13 @@ build_using_distrobox() {
 		exit 1
 	fi
 	acquire_build_lock "${id}"
+
+	# Keep the lock fd out of distrobox; otherwise an interrupted build
+	# leaves it held and `wvm clean` cannot run.
+	distrobox() {
+		# shellcheck disable=SC2154 # set by acquire_build_lock
+		command distrobox "$@" {build_lock_fd}>&-
+	}
 
 	local work_dir="${root}/wine/.${id}.build-${BASHPID}"
 	local build_dir="${work_dir}/build"
