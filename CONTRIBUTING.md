@@ -19,8 +19,8 @@ Columns are `version,source,mono,gecko32,gecko64`.
 
 - Blank lines and lines starting with `#` are ignored.
 - Every row must have exactly five comma-separated fields. Fields are trimmed and CRLF line endings are accepted.
-- Version IDs start with a letter or digit and may contain letters, digits, `.`, `_`, and `-`; `..` is not allowed.
-- `source` is a tarball URL or `git+<url>`, optionally followed by `#<ref>` for a branch or tag. Commit SHAs are not supported.
+- Version IDs start with a letter or digit and may contain letters, digits, `.`, `_`, and `-`; `..` is not allowed. `none`, `file`, and `help` are reserved, and duplicate IDs are rejected across both CSV files.
+- `source` is an `https://` tarball URL or `git+https://`/`git+ssh://`, optionally followed by `#<ref>` for a branch or tag. Commit SHAs are not supported. Mono and gecko URLs must use `https://`.
 - Tarballs must contain exactly one top-level directory, and both source forms must have a `configure` script at the top level.
 - Git sources have no source tarball checksum; mono/gecko checksums are still verified unless `--skip-checksums` is used.
 - Malformed rows are reported with their line number.

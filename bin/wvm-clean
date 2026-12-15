@@ -42,20 +42,33 @@ main() {
 	# Take the same lock as build so we can't delete a directory that's
 	# still in use.
 	local lock_file="${root}/wine/.${name}.lock"
+	local container_marker="${root}/wine/.${name}.container"
 
-	if [[ "${#partials[@]}" -eq 0 && ! -e "${lock_file}" ]]; then
+	if [[ "${#partials[@]}" -eq 0 && ! -e "${lock_file}" && ! -e "${container_marker}" ]]; then
 		log_success "No partial build for wine ${name}"
 		exit 0
 	fi
 
 	acquire_build_lock "${name}"
 
+	# Keep the lock fd out of distrobox commands.
+	distrobox() {
+		# shellcheck disable=SC2154 # set by acquire_build_lock
+		command distrobox "$@" {build_lock_fd}>&-
+	}
+
 	# A build may have finished between the first check and acquiring the lock.
 	mapfile -t partials < <(partial_build_dirs "${name}" || true)
 
-	if [[ "${#partials[@]}" -eq 0 ]]; then
+	if [[ "${#partials[@]}" -eq 0 && ! -e "${container_marker}" ]]; then
 		log_success "No partial build for wine ${name}"
 		exit 0
+	fi
+
+	# shellcheck disable=SC2310 # handle stale container failure explicitly
+	if ! reconcile_container "${container_marker}"; then
+		log_error "Failed to remove stale distrobox container for wine ${name}"
+		exit 1
 	fi
 
 	local path
