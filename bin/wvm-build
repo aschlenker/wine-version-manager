@@ -51,7 +51,7 @@ main() {
 			exit 0
 			;;
 		--build-image)
-			if [[ "$#" -lt 2 || "$2" == -* ]]; then
+			if [[ "$#" -lt 2 || -z "$2" || "$2" == -* ]]; then
 				show_build_help >&2
 				log_error "Missing argument for --build-image"
 				exit 1
@@ -313,6 +313,10 @@ clone_git_source() {
 		log_error "Missing git repository URL in source"
 		return 1
 	fi
+	if [[ "${git_url}" == -* || "${git_url}" == ext::* ]]; then
+		log_error "Unsupported git source URL"
+		return 1
+	fi
 	if [[ "${spec}" == *"#"* && -z "${git_ref}" ]]; then
 		log_error "Missing git ref in source"
 		return 1
@@ -361,7 +365,11 @@ download_source() {
 	if [[ "${source_url}" == git+* ]]; then
 		clone_git_source "${work_dir}/source" "${source_url}"
 	else
-		wget -O "${tarball}" "${source_url}"
+		if [[ "${source_url}" != https://* ]]; then
+			log_error "Unsupported source URL"
+			return 1
+		fi
+		wget --timeout=30 --tries=3 -O "${tarball}" "${source_url}"
 		verify_source "${work_dir}" "${id}" "${tarball}" "$(dirname "${source_url}")/sha512sums.asc"
 
 		mkdir -p "${work_dir}/source"
@@ -374,11 +382,11 @@ download_source() {
 	fi
 
 	mkdir -p "${work_dir}/mono"
-	wget -P "${work_dir}/mono" "${mono}"
+	wget --timeout=30 --tries=3 -P "${work_dir}/mono" "${mono}"
 
 	mkdir -p "${work_dir}/gecko"
-	wget -P "${work_dir}/gecko" "${gecko32}"
-	wget -P "${work_dir}/gecko" "${gecko64}"
+	wget --timeout=30 --tries=3 -P "${work_dir}/gecko" "${gecko32}"
+	wget --timeout=30 --tries=3 -P "${work_dir}/gecko" "${gecko64}"
 
 	verify_addons "${work_dir}" "${mono}" "${gecko32}" "${gecko64}"
 }
@@ -500,7 +508,7 @@ verify_source() {
 	# The checksum file is fetched over HTTPS from the same host as the
 	# tarball. This detects corruption but not a compromised mirror. The file
 	# is PGP-signed; verifying that signature would require WineHQ's key.
-	if ! wget -O "${sums_file}" "${sums_url}"; then
+	if ! wget --timeout=30 --tries=3 -O "${sums_file}" "${sums_url}"; then
 		log_error "Failed to download ${sums_url}"
 		rm -f "${sums_file}"
 		return 1
@@ -518,30 +526,6 @@ verify_source() {
 
 	rm -f "${sums_file}"
 	return "${status}"
-}
-
-reconcile_container() {
-	local container_marker="$1"
-	local container_name
-
-	[[ -e "${container_marker}" ]] || return 0
-
-	if ! container_name=$(cat -- "${container_marker}"); then
-		log_error "Cannot read ${container_marker}"
-		return 1
-	fi
-
-	if [[ -z "${container_name}" ]]; then
-		log_error "Empty container name in ${container_marker}"
-		return 1
-	fi
-
-	destroy_container "${container_name}" "${container_marker}"
-	local status=$?
-	if [[ "${status}" -ne 0 ]]; then
-		log_error "Could not remove stale distrobox ${container_name}"
-		return 1
-	fi
 }
 
 prepare_container() {
@@ -614,64 +598,6 @@ prepare_container() {
 	if ! distrobox enter "${container_name}" -- sudo pacman -Syu --noconfirm "${build_dependencies[@]}"; then
 		return 1
 	fi
-}
-
-# Returns 0 when found, 1 when absent, 2 when distrobox cannot be queried.
-container_exists() {
-	local name="$1"
-	local list
-
-	if ! list=$(distrobox list --no-color 2>/dev/null); then
-		return 2
-	fi
-
-	awk -F'|' -v name="${name}" '
-		NR == 1 { next }
-		{
-			gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2)
-			if ($2 == name) found = 1
-		}
-		END { exit !found }
-	' <<<"${list}"
-}
-
-destroy_container() {
-	local container_name="$1"
-	local container_marker="$2"
-	local status
-
-	if [[ ! -e "${container_marker}" ]]; then
-		return 0
-	fi
-
-	distrobox stop "${container_name}" --yes >/dev/null 2>&1 || true
-	if distrobox rm "${container_name}" --yes >/dev/null 2>&1; then
-		rm -f -- "${container_marker}"
-		return 0
-	fi
-
-	# shellcheck disable=SC2310 # capture "not found" separately from "query failed"
-	if container_exists "${container_name}"; then
-		status=0
-	else
-		status=$?
-	fi
-
-	case "${status}" in
-	0)
-		log_warn "Could not remove distrobox ${container_name}; keeping ${container_marker}"
-		return 1
-		;;
-	1)
-		# The container is gone even though distrobox rm reported failure.
-		rm -f -- "${container_marker}"
-		return 0
-		;;
-	*)
-		log_error "Could not query distrobox containers; keeping ${container_marker}"
-		return 1
-		;;
-	esac
 }
 
 cleanup_container() {

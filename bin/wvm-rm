@@ -39,18 +39,6 @@ main() {
 	local name
 	name=$(basename "${dir}")
 
-	# Hidden dirs are build state, not installs. Point the user at `wvm clean`.
-	if [[ -d "${dir}" && "${name}" == .* ]]; then
-		if [[ "${name}" == .*.build-* ]]; then
-			local partial_version="${name#.}"
-			partial_version="${partial_version%.build-*}"
-			log_error "Refusing to remove partial build state; use wvm clean ${partial_version}"
-		else
-			log_error "Refusing to remove hidden build state; use wvm clean <version>"
-		fi
-		exit 1
-	fi
-
 	if [[ -d "${dir}" ]]; then
 		# Keep the active check and removal atomic with wvm use.
 		acquire_state_lock

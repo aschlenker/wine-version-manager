@@ -127,7 +127,10 @@ main() {
 				log_warn "Wine left disabled"
 			else
 				log_warn "Restoring wine ${current}"
-				enable_wine "${current}" || log_error "Failed to restore wine ${current}"
+				if ! enable_wine "${current}"; then
+					log_error "Failed to restore wine ${current}"
+					disable_wine
+				fi
 			fi
 			exit 1
 		fi
@@ -167,6 +170,9 @@ disable_wine() {
 	destinations=$(managed_link_destinations)
 	while IFS= read -r path; do
 		[[ -n "${path}" ]] || continue
+		if [[ -L /usr/local/share/wine && "${path}" == /usr/local/share/wine/* ]]; then
+			continue
+		fi
 		remove_link "${path}"
 	done <<<"${destinations}"
 
@@ -254,6 +260,11 @@ validate_wine() {
 
 enable_wine() {
 	local version="$1"
+
+	if [[ -L /usr/local/share/wine ]]; then
+		log_error "Refusing to use symlinked /usr/local/share/wine"
+		return 1
+	fi
 
 	# disable_wine may have removed these empty dirs, so recreate them before
 	# recording the root and linking everything up.
